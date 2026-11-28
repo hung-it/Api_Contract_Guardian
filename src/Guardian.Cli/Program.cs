@@ -63,8 +63,8 @@ if (basePath is not null)
             return (int)GateExitCode.Success;
         }
 
-        var requestBodyChanges = RequestBodyCompatibility.Compare(spec, candidate!);
-        decision = policy!.Policy.Evaluate(FindingNormalizer.Parse(output, requestBodyChanges));
+        var bodyChanges = RequestBodyCompatibility.Compare(spec, candidate!);
+        decision = policy!.Policy.Evaluate(FindingNormalizer.Parse(output, bodyChanges));
         exit = decision.Status == AnalysisStatus.PASS ? GateExitCode.Success : GateExitCode.PolicyFailure;
     }
     catch (SpecInputException error)

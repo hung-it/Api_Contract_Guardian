@@ -96,6 +96,33 @@ $allOfAnnotated = Write-ObjectBody 'allof-annotated' @{ allOf = @($openObject + 
 $requiredLabel = @{ type = 'object'; required = @('label') }
 $allOfOrdered = Write-ObjectBody 'allof-ordered' @{ allOf = @($openObject, $requiredLabel) }
 $allOfReordered = Write-ObjectBody 'allof-reordered' @{ allOf = @($requiredLabel, $openObject) }
+function Write-ResponseSchema([string]$Name, [hashtable]$Schema) {
+    Write-Variant $Name { param($spec)
+        $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = $Schema
+    }
+}
+$responseStringSchema = @{ type = 'object'; additionalProperties = @{ type = 'string' } }
+$responseOpenSchema = @{ type = 'object'; additionalProperties = $true }
+$responseString = Write-ResponseSchema 'response-string-extras' $responseStringSchema
+$responseClosed = Write-ResponseSchema 'response-closed-extras' @{ type = 'object'; additionalProperties = $false }
+$responseOpen = Write-ResponseSchema 'response-open-extras' $responseOpenSchema
+$responseCappedClosed = Write-ResponseSchema 'response-capped-closed' @{ type = 'object'; additionalProperties = $false; maxProperties = 0 }
+$responseCapped = Write-ResponseSchema 'response-capped-extras' ($responseOpenSchema + @{ maxProperties = 0 })
+$responseComposed = Write-ResponseSchema 'response-composed-extras' @{ allOf = @($responseOpenSchema) }
+$responseNested = Write-Variant 'response-nested-extras' { param($spec)
+    $spec.components.schemas | Add-Member -NotePropertyName Extra -NotePropertyValue $responseStringSchema
+    $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
+        type = 'object'; properties = @{
+            items = @{ type = 'array'; items = @{ '$ref' = '#/components/schemas/Extra' } }
+        }
+    }
+}
+$responseNestedOpen = Write-Variant 'response-nested-open-extras' { param($spec)
+    $nested = Get-Content -LiteralPath $responseNested -Raw | ConvertFrom-Json
+    $nested.components.schemas.Extra.additionalProperties = $true
+    $spec.components = $nested.components
+    $spec.paths = $nested.paths
+}
 $capped = @{ required = @('label'); maxProperties = 1 }
 $cappedOpen = Write-ObjectBody 'capped-open' ($openObject + $capped)
 $cappedClosed = Write-ObjectBody 'capped-closed' ($closedObject + $capped)
@@ -205,6 +232,18 @@ $goldens = @(
        Rule = 'response-required-property-removed'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'response-became-optional'; Args = @('compare', '--base', $base31, '--candidate', $optionalResponse, '--policy', $relaxed);
        Code = 2; Status = 'FAIL'; Rule = 'response-property-became-optional'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-typed-extras-widened'; Args = @('compare', '--base', $responseString, '--candidate', $responseOpen);
+       Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-closed-extras-widened'; Args = @('compare', '--base', $responseClosed, '--candidate', $responseString);
+       Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-extras-narrowed'; Args = @('compare', '--base', $responseOpen, '--candidate', $responseString);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-extras-capped'; Args = @('compare', '--base', $responseCappedClosed, '--candidate', $responseCapped);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-extras-nested-ref'; Args = @('compare', '--base', $responseNested, '--candidate', $responseNestedOpen);
+       Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-extras-composed'; Args = @('compare', '--base', $responseString, '--candidate', $responseComposed);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'request-media-type-removed'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType, '--policy', $relaxed);
        Code = 2; Status = 'FAIL'; Rule = 'request-body-media-type-removed'; Severity = 'ERR'; Method = 'POST'; Path = '/tasks' }
     @{ Name = 'request-media-type-removed-strict'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType);

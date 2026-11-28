@@ -15,6 +15,8 @@ internal static class RequestBodyCompatibility
     private const string NarrowedAdditional = "request-body-additional-properties-narrowed";
     private const string NarrowedProperty = "request-body-optional-property-narrowed";
     private const string Unproven = "request-body-compatibility-unproven";
+    private const string WidenedResponse = "response-body-additional-properties-widened";
+    private const string ResponseUnproven = "response-body-compatibility-unproven";
     private static readonly Regex PathParameter = new(@"\{[^{}]+\}");
     private static readonly string[] Methods = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 
@@ -31,7 +33,7 @@ internal static class RequestBodyCompatibility
         }
         catch (Exception error) when (error is JsonException or YamlException or ArgumentException or InvalidOperationException)
         {
-            throw new EngineException("Could not inspect the validated request body schemas.");
+            throw new EngineException("Could not inspect the validated request and response body schemas.");
         }
     }
 
@@ -63,8 +65,12 @@ internal static class RequestBodyCompatibility
                 var newPath = Resolve(candidate, candidateItem);
                 foreach (var method in Methods)
                 {
-                    var oldBody = (oldPath?[method] as JsonObject)?["requestBody"];
-                    var newBody = (newPath?[method] as JsonObject)?["requestBody"];
+                    var oldOperation = oldPath?[method] as JsonObject;
+                    var newOperation = newPath?[method] as JsonObject;
+                    var verb = method.ToUpperInvariant();
+                    CompareResponses(oldOperation?["responses"], newOperation?["responses"], verb, path);
+                    var oldBody = oldOperation?["requestBody"];
+                    var newBody = newOperation?["requestBody"];
                     if (Resolve(baseline, oldBody)?["content"] is not JsonObject oldContent
                         || Resolve(candidate, newBody)?["content"] is not JsonObject newContent)
                     {
@@ -73,11 +79,109 @@ internal static class RequestBodyCompatibility
                     foreach (var (mediaType, oldMedia) in oldContent)
                     {
                         CompareSchema((oldMedia as JsonObject)?["schema"], (newContent[mediaType] as JsonObject)?["schema"],
-                            method.ToUpperInvariant(), path, mediaType, "#", 0);
+                            verb, path, mediaType, "#", 0);
                     }
                 }
             }
             return _findings;
+        }
+
+        private void CompareResponses(JsonNode? before, JsonNode? after, string method, string path)
+        {
+            if (before is not JsonObject prior || after is not JsonObject next)
+            {
+                return;
+            }
+            foreach (var (status, response) in prior)
+            {
+                if (status.StartsWith("x-", StringComparison.OrdinalIgnoreCase)
+                    || Resolve(baseline, response)?["content"] is not JsonObject oldContent
+                    || Resolve(candidate, next[status])?["content"] is not JsonObject newContent)
+                {
+                    continue;
+                }
+                foreach (var (mediaType, oldMedia) in oldContent)
+                {
+                    CompareResponseSchema((oldMedia as JsonObject)?["schema"],
+                        (newContent[mediaType] as JsonObject)?["schema"], (method, path, status, mediaType), "#", 0);
+                }
+            }
+        }
+
+        private void CompareResponseSchema(JsonNode? before, JsonNode? after,
+            (string Method, string Path, string Status, string MediaType) response, string location, int depth)
+        {
+            if (before is null || after is null)
+            {
+                return;
+            }
+            CheckBudget(depth);
+            var oldSchema = Resolve(baseline, before, schema: true);
+            var newSchema = Resolve(candidate, after, schema: true);
+            if (IsBoolean(oldSchema?["writeOnly"], true) || IsBoolean(newSchema?["writeOnly"], true))
+            {
+                return;
+            }
+            if (oldSchema is null || newSchema is null
+                || HasComplexConstraints(oldSchema, "writeOnly") || HasComplexConstraints(newSchema, "writeOnly"))
+            {
+                var oldShape = ValidationShape(baseline, before, [], 0);
+                var newShape = ValidationShape(candidate, after, [], 0);
+                if (!JsonNode.DeepEquals(oldShape, newShape)
+                    && (ChecksAdditionalProperties(oldShape) || ChecksAdditionalProperties(newShape)))
+                {
+                    ResponseFinding(response, location, definite: false);
+                }
+                return;
+            }
+            if (!_ancestors.Add((oldSchema, newSchema)))
+            {
+                return;
+            }
+            if (AllowsType(oldSchema, "object") && AllowsType(newSchema, "object"))
+            {
+                var oldProperties = oldSchema["properties"] as JsonObject;
+                var newProperties = newSchema["properties"] as JsonObject;
+                var required = (newSchema["required"] as JsonArray)?.Select(name => name!.GetValue<string>())
+                    .Where(name => !IsBoolean(Resolve(candidate, newProperties?[name])?["writeOnly"], true)) ?? [];
+                var hasAdditional = HasRoomForExtraProperty(newSchema, newProperties, candidate, "writeOnly")
+                    || required.Any(name => oldProperties?[name] is null && newProperties?[name] is null);
+                if (hasAdditional)
+                {
+                    var compatible = IsCompatible(oldSchema["additionalProperties"], newSchema["additionalProperties"], response: true);
+                    if (compatible != true)
+                    {
+                        ResponseFinding(response, location + "/additionalProperties",
+                            compatible == false && CanSatisfyRequired(newSchema, required, candidate));
+                    }
+                }
+                if (oldProperties is not null && newProperties is not null)
+                {
+                    foreach (var (name, property) in oldProperties)
+                    {
+                        CompareResponseSchema(property, newProperties[name], response,
+                            PropertyLocation(location, name), depth + 1);
+                    }
+                }
+            }
+            if (AllowsType(oldSchema, "array") && AllowsType(newSchema, "array"))
+            {
+                CompareResponseSchema(oldSchema["items"], newSchema["items"], response, location + "/items", depth + 1);
+            }
+            _ancestors.Remove((oldSchema, newSchema));
+        }
+
+        private void ResponseFinding((string Method, string Path, string Status, string MediaType) response,
+            string location, bool definite)
+        {
+            var (method, path, status, mediaType) = response;
+            var rule = definite ? WidenedResponse : ResponseUnproven;
+            var fingerprint = FindingNormalizer.Fingerprint(
+                ["guardian-finding-v1", "guardian", rule, method, path, status, mediaType, location]);
+            var message = definite ? "Additional properties can contain values the previous schema rejects."
+                : "Compatibility of this changed response schema could not be proven.";
+            _findings.Add(new(rule, definite ? FindingSeverity.ERR : FindingSeverity.UNKNOWN, method, path,
+                "paths", null, null, $"{message} Response {status} {mediaType} at {location}.", fingerprint));
         }
 
         private void CompareSchema(JsonNode? before, JsonNode? after, string method, string path,
@@ -190,7 +294,8 @@ internal static class RequestBodyCompatibility
                 $"{message} Request body {mediaType} at {location}.", fingerprint));
         }
 
-        private bool HasRoomForExtraProperty(JsonObject schema, JsonObject? properties)
+        private bool HasRoomForExtraProperty(JsonObject schema, JsonObject? properties,
+            JsonObject? document = null, string excluded = "readOnly")
         {
             if (schema["maxProperties"] is not JsonValue cap || !cap.TryGetValue<int>(out var maximum))
             {
@@ -198,17 +303,21 @@ internal static class RequestBodyCompatibility
             }
             var occupied = (schema["required"] as JsonArray)?.Count(name => name is JsonValue key
                 && key.TryGetValue<string>(out var value)
-                && !IsBoolean(Resolve(baseline, properties?[value])?["readOnly"], true)) ?? 0;
+                && !IsBoolean(Resolve(document ?? baseline, properties?[value])?[excluded], true)) ?? 0;
             return occupied < maximum;
         }
 
         private bool Equivalent(JsonNode? before, JsonNode? after) =>
             JsonNode.DeepEquals(ValidationShape(baseline, before, [], 0), ValidationShape(candidate, after, [], 0));
 
-        private bool? IsCompatible(JsonNode? before, JsonNode? after)
+        private bool? IsCompatible(JsonNode? before, JsonNode? after, bool response = false)
         {
             var oldDomain = ValueDomain(baseline, before);
             var newDomain = ValueDomain(candidate, after);
+            if (response)
+            {
+                (oldDomain, newDomain) = (newDomain, oldDomain);
+            }
             if (oldDomain == Domain.None || newDomain == Domain.Any)
             {
                 return true;
@@ -220,7 +329,7 @@ internal static class RequestBodyCompatibility
             return Equivalent(before, after) ? true : null;
         }
 
-        private bool CanSatisfyRequired(JsonObject schema, IEnumerable<string> required)
+        private bool CanSatisfyRequired(JsonObject schema, IEnumerable<string> required, JsonObject? document = null)
         {
             if (schema["dependencies"] is not null || schema["dependentRequired"] is not null
                 || schema["minProperties"] is JsonValue minimum && schema["maxProperties"] is JsonValue maximum
@@ -231,13 +340,13 @@ internal static class RequestBodyCompatibility
             return required.All(name =>
             {
                 var restriction = (schema["properties"] as JsonObject)?[name] ?? schema["additionalProperties"];
-                var domain = ValueDomain(baseline, restriction);
+                var domain = ValueDomain(document ?? baseline, restriction);
                 if (domain is not null)
                 {
                     return domain != Domain.None;
                 }
                 // A plain string enum also supplies a witness for a required field.
-                var field = Resolve(baseline, restriction, schema: true);
+                var field = Resolve(document ?? baseline, restriction, schema: true);
                 return field?["enum"] is JsonArray choices && IsString(field["type"], "string")
                     && field.All(pair => pair.Key is "type" or "enum" || IsAnnotation(pair.Key))
                     && choices.Any(choice => choice?.GetValueKind() == JsonValueKind.String);
@@ -285,6 +394,19 @@ internal static class RequestBodyCompatibility
             return shape;
         }
     }
+
+    private static bool ChecksAdditionalProperties(JsonNode? shape) => shape is JsonObject schema && schema.Any(field =>
+        field switch
+        {
+            ("additionalProperties", _) => true,
+            ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
+                map.Any(entry => ChecksAdditionalProperties(entry.Value)),
+            ("allOf" or "anyOf" or "oneOf" or "prefixItems", JsonArray branches) =>
+                branches.Any(ChecksAdditionalProperties),
+            ("$ref" or "items" or "not" or "if" or "then" or "else" or "contains" or "unevaluatedProperties"
+                or "unevaluatedItems" or "additionalItems", _) => ChecksAdditionalProperties(field.Value),
+            _ => false,
+        });
 
     private static JsonNode? Canonical(JsonNode? node) => node switch
     {
@@ -352,7 +474,7 @@ internal static class RequestBodyCompatibility
     private static string PropertyLocation(string location, string name) => location + "/properties/"
         + name.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal);
 
-    private static bool HasComplexConstraints(JsonObject schema) => IsBoolean(schema["readOnly"], true)
+    private static bool HasComplexConstraints(JsonObject schema, string excluded = "readOnly") => IsBoolean(schema[excluded], true)
         || schema.Any(field => field.Key is "allOf" or "oneOf" or "anyOf" or "not" or "if" or "then" or "else"
             or "const" or "enum" or "patternProperties" or "propertyNames" or "unevaluatedProperties" or "dependentSchemas");
 

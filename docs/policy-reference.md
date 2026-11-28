@@ -30,6 +30,7 @@ Run `guardian compare --base base.json --candidate candidate.json --policy .guar
 - `request-property-enum-value-removed`
 - `request-property-type-changed` (ERR)
 - `request-property-type-generalized` (INFO)
+- `response-body-additional-properties-widened` (ERR)
 - `response-property-became-optional` (ERR)
 - `response-property-type-changed`
 - `response-required-property-removed`
@@ -42,6 +43,11 @@ The supplemental checks cover nested properties, array items and internal refere
 A validation change in a composed schema that the comparison cannot prove compatible
 produces the UNKNOWN finding `request-body-compatibility-unproven`. Description and
 example edits and reordering unchanged `allOf` branches leave the validation shape unchanged.
+
+For response bodies, the candidate's additional-property values must fit the baseline.
+This check pairs operations, response codes and media types and follows nested properties,
+array items and internal references. An affected response schema that cannot be compared
+produces the UNKNOWN finding `response-body-compatibility-unproven`.
 
 An unmapped finding stays UNKNOWN. With `fail_on_unknown: true`, UNKNOWN yields `INDETERMINATE` and exit `2`, even if there are ERR findings. With `false`, known findings decide the verdict. A known finding at or above the effective threshold yields `FAIL` and exit `2`. Otherwise the report is `PASS` and the exit code is `0`.
 
