@@ -49,8 +49,10 @@ This check pairs operations, response codes and media types and follows nested p
 array items and internal references. An affected response schema that cannot be compared
 produces the UNKNOWN finding `response-body-compatibility-unproven`.
 For OpenAPI 3.1, the supplemental checks compare `prefixItems` by index and use `items`
-for subsequent positions. Changed response constraints involving `unevaluatedProperties`
-or `unevaluatedItems` can produce an UNKNOWN finding when their effect is uncertain.
+for subsequent positions. An item schema proven impossible also makes later positions
+unreachable in the source array. Changed response validation involving `if` with
+`then` or `else`, `unevaluatedProperties` or `unevaluatedItems` can produce an UNKNOWN
+finding when its effect is uncertain.
 
 An unmapped finding stays UNKNOWN. With `fail_on_unknown: true`, UNKNOWN yields `INDETERMINATE` and exit `2`, even if there are ERR findings. With `false`, known findings decide the verdict. A known finding at or above the effective threshold yields `FAIL` and exit `2`. Otherwise the report is `PASS` and the exit code is `0`.
 

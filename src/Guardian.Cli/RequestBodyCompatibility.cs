@@ -41,7 +41,7 @@ internal static class RequestBodyCompatibility
     {
         private readonly List<ContractFinding> _findings = [];
         private readonly HashSet<(JsonObject, JsonObject)> _ancestors = [];
-        private readonly bool _tupleSchemas = baseline["openapi"]?.GetValue<string>()
+        private readonly bool _openApi31 = baseline["openapi"]?.GetValue<string>()
             .StartsWith("3.1.", StringComparison.Ordinal) == true;
         private int _visited;
 
@@ -130,7 +130,7 @@ internal static class RequestBodyCompatibility
                 var oldShape = ValidationShape(baseline, before, [], 0);
                 var newShape = ValidationShape(candidate, after, [], 0);
                 if (!JsonNode.DeepEquals(oldShape, newShape)
-                    && (ChecksPropertyOrItemCoverage(oldShape) || ChecksPropertyOrItemCoverage(newShape)))
+                    && (NeedsResponseFallback(oldShape) || NeedsResponseFallback(newShape)))
                 {
                     ResponseFinding(response, location, definite: false);
                 }
@@ -288,7 +288,7 @@ internal static class RequestBodyCompatibility
         private IEnumerable<(JsonNode? Before, JsonNode? After, string Segment)> ArrayItems(
             JsonObject before, JsonObject after, bool response)
         {
-            if (!_tupleSchemas)
+            if (!_openApi31)
             {
                 yield return (before["items"], after["items"], "/items");
                 yield break;
@@ -307,13 +307,14 @@ internal static class RequestBodyCompatibility
             {
                 var oldItem = left is not null && index < left.Count ? left[index] : oldTail;
                 var newItem = right is not null && index < right.Count ? right[index] : newTail;
-                if (IsBoolean(ResolveNode(document, response ? newItem : oldItem, schema: true), false))
+                if (IsImpossibleItem(ResolveNode(document, response ? newItem : oldItem, schema: true)))
                 {
+                    // A valid source array cannot reach any later position either.
                     yield break;
                 }
                 yield return (oldItem, newItem, "/prefixItems/" + index.ToString(CultureInfo.InvariantCulture));
             }
-            if (prefixLength < limit && !IsBoolean(ResolveNode(document, response ? newTail : oldTail, schema: true), false))
+            if (prefixLength < limit && !IsImpossibleItem(ResolveNode(document, response ? newTail : oldTail, schema: true)))
             {
                 yield return (oldTail, newTail, "/items");
             }
@@ -374,8 +375,7 @@ internal static class RequestBodyCompatibility
         private bool CanSatisfyRequired(JsonObject schema, IEnumerable<string> required, JsonObject? document = null)
         {
             if (schema["dependencies"] is not null || schema["dependentRequired"] is not null
-                || schema["minProperties"] is JsonValue minimum && schema["maxProperties"] is JsonValue maximum
-                    && minimum.TryGetValue<int>(out var min) && maximum.TryGetValue<int>(out var max) && min > max)
+                || HasConflictingPropertyBounds(schema))
             {
                 return false;
             }
@@ -435,20 +435,40 @@ internal static class RequestBodyCompatibility
             ancestors.Remove(schema);
             return shape;
         }
+
+        private bool NeedsResponseFallback(JsonNode? shape)
+        {
+            return shape is JsonObject schema
+                && (_openApi31 && schema.ContainsKey("if") && (schema.ContainsKey("then") || schema.ContainsKey("else"))
+                    || schema.Any(field => field switch
+                    {
+                        ("additionalProperties" or "unevaluatedProperties" or "unevaluatedItems", _) => true,
+                        ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
+                            map.Any(entry => NeedsResponseFallback(entry.Value)),
+                        ("allOf" or "anyOf" or "oneOf" or "prefixItems", JsonArray branches) =>
+                            branches.Any(NeedsResponseFallback),
+                        ("$ref" or "items" or "not" or "if" or "then" or "else" or "contains"
+                         or "propertyNames" or "additionalItems", _) =>
+                            NeedsResponseFallback(field.Value),
+                        _ => false,
+                    }));
+        }
     }
 
-    private static bool ChecksPropertyOrItemCoverage(JsonNode? shape) => shape is JsonObject schema && schema.Any(field =>
-        field switch
+    private static bool IsImpossibleItem(JsonNode? item)
+    {
+        if (item is not JsonObject schema)
         {
-            ("additionalProperties" or "unevaluatedProperties" or "unevaluatedItems", _) => true,
-            ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
-                map.Any(entry => ChecksPropertyOrItemCoverage(entry.Value)),
-            ("allOf" or "anyOf" or "oneOf" or "prefixItems", JsonArray branches) =>
-                branches.Any(ChecksPropertyOrItemCoverage),
-            ("$ref" or "items" or "not" or "if" or "then" or "else" or "contains" or "additionalItems", _) =>
-                ChecksPropertyOrItemCoverage(field.Value),
-            _ => false,
-        });
+            return IsBoolean(item, false);
+        }
+        var type = schema["type"];
+        return HasConflictingPropertyBounds(schema)
+            && IsString(type is JsonArray { Count: 1 } types ? types[0] : type, "object");
+    }
+
+    private static bool HasConflictingPropertyBounds(JsonObject schema) =>
+        schema["minProperties"] is JsonValue minimum && schema["maxProperties"] is JsonValue maximum
+        && minimum.TryGetValue<int>(out var min) && maximum.TryGetValue<int>(out var max) && min > max;
 
     private static JsonNode? Canonical(JsonNode? node) => node switch
     {

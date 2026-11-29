@@ -151,6 +151,49 @@ $responseUnevaluatedItemsOpen = Write-ResponseSchema 'response-unevaluated-items
 }
 $responseContainsTyped = Write-ResponseSchema 'response-contains-typed' @{ type = 'array'; contains = $responseStringSchema }
 $responseContainsOpen = Write-ResponseSchema 'response-contains-open' @{ type = 'array'; contains = $responseOpenSchema }
+$conditional = @{ type = 'object'; if = @{ required = @('flag') }; then = @{ required = @('key') } }
+$looserThen = @{ type = 'object'; if = $conditional.if; then = @{} }
+$differentIf = @{ type = 'object'; if = @{ required = @('other') }; then = $conditional.then }
+$responseConditional = Write-ResponseSchema 'response-conditional' $conditional
+$responseLooserThen = Write-ResponseSchema 'response-looser-then' $looserThen
+$responseDifferentIf = Write-ResponseSchema 'response-different-if' $differentIf
+$responseConditionalDocs = Write-ResponseSchema 'response-conditional-docs' ($conditional + @{ description = 'Updated' })
+function Write-NestedConditional([string]$Name, [hashtable]$Schema) {
+    Write-Variant $Name { param($spec)
+        $spec.components.schemas | Add-Member -NotePropertyName Bag -NotePropertyValue $Schema
+        $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
+            type = 'object'; properties = @{ bag = @{ '$ref' = '#/components/schemas/Bag' } }
+        }
+    }
+}
+$responseNestedConditional = Write-NestedConditional 'response-nested-conditional' $conditional
+$responseNestedLooserThen = Write-NestedConditional 'response-nested-looser-then' $looserThen
+$responseConditionalNames = Write-ResponseSchema 'response-conditional-names' @{
+    type = 'object'; propertyNames = @{ if = @{ pattern = '^x' }; then = @{ minLength = 3 } }
+}
+$responseLooserNames = Write-ResponseSchema 'response-looser-names' @{
+    type = 'object'; propertyNames = @{ if = @{ pattern = '^x' }; then = @{} }
+}
+$impossibleObject = @{ type = 'object'; minProperties = 1; maxProperties = 0 }
+$requestImpossibleOpen = Write-ObjectBody 'request-impossible-prefix-open' @{
+    type = 'array'; prefixItems = @($impossibleObject, $responseOpenSchema); items = $false
+}
+$requestImpossibleTyped = Write-ObjectBody 'request-impossible-prefix-typed' @{
+    type = 'array'; prefixItems = @($impossibleObject, $responseStringSchema); items = $false
+}
+function Write-ResponseSecondItem([string]$Name, [hashtable]$FirstItem, [hashtable]$SecondItem) {
+    Write-Variant $Name { param($spec)
+        $spec.components.schemas | Add-Member -NotePropertyName FirstItem -NotePropertyValue $FirstItem
+        $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
+            type = 'array'; prefixItems = @(@{ '$ref' = '#/components/schemas/FirstItem' }, $SecondItem); items = $false
+        }
+    }
+}
+$responseImpossibleTyped = Write-ResponseSecondItem 'response-impossible-prefix-typed' $impossibleObject $responseStringSchema
+$responseImpossibleOpen = Write-ResponseSecondItem 'response-impossible-prefix-open' $impossibleObject $responseOpenSchema
+$reachableObject = @{ type = @('object', 'null'); minProperties = 1; maxProperties = 0 }
+$responseReachableTyped = Write-ResponseSecondItem 'response-reachable-prefix-typed' $reachableObject $responseStringSchema
+$responseReachableOpen = Write-ResponseSecondItem 'response-reachable-prefix-open' $reachableObject $responseOpenSchema
 $responseNested = Write-Variant 'response-nested-extras' { param($spec)
     $spec.components.schemas | Add-Member -NotePropertyName Extra -NotePropertyValue $responseStringSchema
     $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
@@ -306,6 +349,22 @@ $goldens = @(
        Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'response-extras-within-contains'; Args = @('compare', '--base', $responseContainsTyped, '--candidate', $responseContainsOpen);
        Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-conditional-then'; Args = @('compare', '--base', $responseConditional, '--candidate', $responseLooserThen);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-conditional-if'; Args = @('compare', '--base', $responseConditional, '--candidate', $responseDifferentIf);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-conditional-nested-ref'; Args = @('compare', '--base', $responseNestedConditional, '--candidate', $responseNestedLooserThen);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-conditional-property-names'; Args = @('compare', '--base', $responseConditionalNames, '--candidate', $responseLooserNames);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-conditional-docs-only'; Args = @('compare', '--base', $responseConditional, '--candidate', $responseConditionalDocs);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'request-second-item-unreachable'; Args = @('compare', '--base', $requestImpossibleOpen, '--candidate', $requestImpossibleTyped);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-second-item-unreachable'; Args = @('compare', '--base', $responseImpossibleTyped, '--candidate', $responseImpossibleOpen);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-second-item-reachable'; Args = @('compare', '--base', $responseReachableTyped, '--candidate', $responseReachableOpen);
+       Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'request-media-type-removed'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType, '--policy', $relaxed);
        Code = 2; Status = 'FAIL'; Rule = 'request-body-media-type-removed'; Severity = 'ERR'; Method = 'POST'; Path = '/tasks' }
     @{ Name = 'request-media-type-removed-strict'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType);
