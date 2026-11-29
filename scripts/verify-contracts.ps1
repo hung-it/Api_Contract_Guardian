@@ -109,6 +109,48 @@ $responseOpen = Write-ResponseSchema 'response-open-extras' $responseOpenSchema
 $responseCappedClosed = Write-ResponseSchema 'response-capped-closed' @{ type = 'object'; additionalProperties = $false; maxProperties = 0 }
 $responseCapped = Write-ResponseSchema 'response-capped-extras' ($responseOpenSchema + @{ maxProperties = 0 })
 $responseComposed = Write-ResponseSchema 'response-composed-extras' @{ allOf = @($responseOpenSchema) }
+$requestTupleOpen = Write-ObjectBody 'request-tuple-open' @{
+    type = 'array'; prefixItems = @($responseOpenSchema); items = $false
+}
+$requestTupleTyped = Write-ObjectBody 'request-tuple-typed' @{
+    type = 'array'; prefixItems = @($responseStringSchema); items = $false
+}
+$responseTupleOpen = Write-ResponseSchema 'response-tuple-open' @{
+    type = 'array'; prefixItems = @($responseOpenSchema); items = $false
+}
+$responseTupleTyped = Write-ResponseSchema 'response-tuple-typed' @{
+    type = 'array'; prefixItems = @($responseStringSchema); items = $false
+}
+function Write-ResponseTupleRef([string]$Name, [hashtable]$Item) {
+    Write-Variant $Name { param($spec)
+        $spec.components.schemas | Add-Member -NotePropertyName TupleItem -NotePropertyValue $Item
+        $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
+            type = 'array'; prefixItems = @(@{ '$ref' = '#/components/schemas/TupleItem' }); items = $false
+        }
+    }
+}
+$responseTupleRefTyped = Write-ResponseTupleRef 'response-tuple-ref-typed' $responseStringSchema
+$responseTupleRefOpen = Write-ResponseTupleRef 'response-tuple-ref-open' $responseOpenSchema
+$responseTailTyped = Write-ResponseSchema 'response-tail-typed' @{
+    type = 'array'; items = $responseStringSchema
+}
+$responseTupleCappedOpen = Write-ResponseSchema 'response-tuple-capped-open' @{
+    type = 'array'; maxItems = 0; prefixItems = @($responseOpenSchema); items = $false
+}
+$responseTupleCappedTyped = Write-ResponseSchema 'response-tuple-capped-typed' @{
+    type = 'array'; maxItems = 0; prefixItems = @($responseStringSchema); items = $false
+}
+$unevaluated = @{ type = 'object'; properties = @{ id = @{ type = 'integer' } } }
+$responseUnevaluatedClosed = Write-ResponseSchema 'response-unevaluated-closed' ($unevaluated + @{ unevaluatedProperties = $false })
+$responseUnevaluatedOpen = Write-ResponseSchema 'response-unevaluated-open' ($unevaluated + @{ unevaluatedProperties = $true })
+$responseUnevaluatedItemsClosed = Write-ResponseSchema 'response-unevaluated-items-closed' @{
+    type = 'array'; prefixItems = @(@{ type = 'string' }); unevaluatedItems = $false
+}
+$responseUnevaluatedItemsOpen = Write-ResponseSchema 'response-unevaluated-items-open' @{
+    type = 'array'; prefixItems = @(@{ type = 'string' }); unevaluatedItems = $true
+}
+$responseContainsTyped = Write-ResponseSchema 'response-contains-typed' @{ type = 'array'; contains = $responseStringSchema }
+$responseContainsOpen = Write-ResponseSchema 'response-contains-open' @{ type = 'array'; contains = $responseOpenSchema }
 $responseNested = Write-Variant 'response-nested-extras' { param($spec)
     $spec.components.schemas | Add-Member -NotePropertyName Extra -NotePropertyValue $responseStringSchema
     $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
@@ -243,6 +285,26 @@ $goldens = @(
     @{ Name = 'response-extras-nested-ref'; Args = @('compare', '--base', $responseNested, '--candidate', $responseNestedOpen);
        Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'response-extras-composed'; Args = @('compare', '--base', $responseString, '--candidate', $responseComposed);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'request-prefix-extras-narrowed'; Args = @('compare', '--base', $requestTupleOpen, '--candidate', $requestTupleTyped);
+       Code = 2; Status = 'FAIL'; Rule = 'request-body-additional-properties-narrowed'; Severity = 'ERR'; Method = 'POST'; Path = '/tasks' }
+    @{ Name = 'request-prefix-extras-widened'; Args = @('compare', '--base', $requestTupleTyped, '--candidate', $requestTupleOpen);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-prefix-extras-widened'; Args = @('compare', '--base', $responseTupleTyped, '--candidate', $responseTupleOpen);
+       Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-prefix-extras-through-ref'; Args = @('compare', '--base', $responseTupleRefTyped, '--candidate', $responseTupleRefOpen);
+       Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-prefix-extras-narrowed'; Args = @('compare', '--base', $responseTupleOpen, '--candidate', $responseTupleTyped);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-prefix-falls-back-to-items'; Args = @('compare', '--base', $responseTailTyped, '--candidate', $responseTupleOpen);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-prefix-extras-unreachable'; Args = @('compare', '--base', $responseTupleCappedTyped, '--candidate', $responseTupleCappedOpen);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-unevaluated-properties'; Args = @('compare', '--base', $responseUnevaluatedClosed, '--candidate', $responseUnevaluatedOpen);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-unevaluated-items'; Args = @('compare', '--base', $responseUnevaluatedItemsClosed, '--candidate', $responseUnevaluatedItemsOpen);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-extras-within-contains'; Args = @('compare', '--base', $responseContainsTyped, '--candidate', $responseContainsOpen);
        Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'request-media-type-removed'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType, '--policy', $relaxed);
        Code = 2; Status = 'FAIL'; Rule = 'request-body-media-type-removed'; Severity = 'ERR'; Method = 'POST'; Path = '/tasks' }

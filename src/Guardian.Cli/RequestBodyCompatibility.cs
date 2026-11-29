@@ -41,6 +41,8 @@ internal static class RequestBodyCompatibility
     {
         private readonly List<ContractFinding> _findings = [];
         private readonly HashSet<(JsonObject, JsonObject)> _ancestors = [];
+        private readonly bool _tupleSchemas = baseline["openapi"]?.GetValue<string>()
+            .StartsWith("3.1.", StringComparison.Ordinal) == true;
         private int _visited;
 
         internal IReadOnlyList<ContractFinding> FindChanges()
@@ -128,7 +130,7 @@ internal static class RequestBodyCompatibility
                 var oldShape = ValidationShape(baseline, before, [], 0);
                 var newShape = ValidationShape(candidate, after, [], 0);
                 if (!JsonNode.DeepEquals(oldShape, newShape)
-                    && (ChecksAdditionalProperties(oldShape) || ChecksAdditionalProperties(newShape)))
+                    && (ChecksPropertyOrItemCoverage(oldShape) || ChecksPropertyOrItemCoverage(newShape)))
                 {
                     ResponseFinding(response, location, definite: false);
                 }
@@ -166,7 +168,10 @@ internal static class RequestBodyCompatibility
             }
             if (AllowsType(oldSchema, "array") && AllowsType(newSchema, "array"))
             {
-                CompareResponseSchema(oldSchema["items"], newSchema["items"], response, location + "/items", depth + 1);
+                foreach (var (oldItem, newItem, segment) in ArrayItems(oldSchema, newSchema, response: true))
+                {
+                    CompareResponseSchema(oldItem, newItem, response, location + segment, depth + 1);
+                }
             }
             _ancestors.Remove((oldSchema, newSchema));
         }
@@ -272,9 +277,46 @@ internal static class RequestBodyCompatibility
             }
             if (AllowsType(oldSchema, "array") && AllowsType(newSchema, "array"))
             {
-                CompareSchema(oldSchema["items"], newSchema["items"], method, path, mediaType, location + "/items", depth + 1);
+                foreach (var (oldItem, newItem, segment) in ArrayItems(oldSchema, newSchema, response: false))
+                {
+                    CompareSchema(oldItem, newItem, method, path, mediaType, location + segment, depth + 1);
+                }
             }
             _ancestors.Remove((oldSchema, newSchema));
+        }
+
+        private IEnumerable<(JsonNode? Before, JsonNode? After, string Segment)> ArrayItems(
+            JsonObject before, JsonObject after, bool response)
+        {
+            if (!_tupleSchemas)
+            {
+                yield return (before["items"], after["items"], "/items");
+                yield break;
+            }
+            var left = before["prefixItems"] as JsonArray;
+            var right = after["prefixItems"] as JsonArray;
+            var prefixLength = Math.Max(left?.Count ?? 0, right?.Count ?? 0);
+            var source = response ? after : before;
+            var document = response ? candidate : baseline;
+            var limit = source["maxItems"] is JsonValue cap && cap.TryGetValue<int>(out var maximum)
+                ? maximum : int.MaxValue;
+            var open = JsonValue.Create(true);
+            var oldTail = before["items"] ?? open;
+            var newTail = after["items"] ?? open;
+            for (var index = 0; index < Math.Min(prefixLength, limit); index++)
+            {
+                var oldItem = left is not null && index < left.Count ? left[index] : oldTail;
+                var newItem = right is not null && index < right.Count ? right[index] : newTail;
+                if (IsBoolean(ResolveNode(document, response ? newItem : oldItem, schema: true), false))
+                {
+                    yield break;
+                }
+                yield return (oldItem, newItem, "/prefixItems/" + index.ToString(CultureInfo.InvariantCulture));
+            }
+            if (prefixLength < limit && !IsBoolean(ResolveNode(document, response ? newTail : oldTail, schema: true), false))
+            {
+                yield return (oldTail, newTail, "/items");
+            }
         }
 
         private void CheckBudget(int depth)
@@ -374,7 +416,7 @@ internal static class RequestBodyCompatibility
                 }
                 shape[key] = (key, value) switch
                 {
-                    ("$ref", _) when Resolve(document, schema) is { } target =>
+                    ("$ref", _) when ResolveNode(document, schema) is { } target =>
                         ValidationShape(document, target, ancestors, depth + 1),
                     ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
                         new JsonObject(map.Select(item => KeyValuePair.Create(item.Key,
@@ -395,16 +437,16 @@ internal static class RequestBodyCompatibility
         }
     }
 
-    private static bool ChecksAdditionalProperties(JsonNode? shape) => shape is JsonObject schema && schema.Any(field =>
+    private static bool ChecksPropertyOrItemCoverage(JsonNode? shape) => shape is JsonObject schema && schema.Any(field =>
         field switch
         {
-            ("additionalProperties", _) => true,
+            ("additionalProperties" or "unevaluatedProperties" or "unevaluatedItems", _) => true,
             ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
-                map.Any(entry => ChecksAdditionalProperties(entry.Value)),
+                map.Any(entry => ChecksPropertyOrItemCoverage(entry.Value)),
             ("allOf" or "anyOf" or "oneOf" or "prefixItems", JsonArray branches) =>
-                branches.Any(ChecksAdditionalProperties),
-            ("$ref" or "items" or "not" or "if" or "then" or "else" or "contains" or "unevaluatedProperties"
-                or "unevaluatedItems" or "additionalItems", _) => ChecksAdditionalProperties(field.Value),
+                branches.Any(ChecksPropertyOrItemCoverage),
+            ("$ref" or "items" or "not" or "if" or "then" or "else" or "contains" or "additionalItems", _) =>
+                ChecksPropertyOrItemCoverage(field.Value),
             _ => false,
         });
 
@@ -476,7 +518,8 @@ internal static class RequestBodyCompatibility
 
     private static bool HasComplexConstraints(JsonObject schema, string excluded = "readOnly") => IsBoolean(schema[excluded], true)
         || schema.Any(field => field.Key is "allOf" or "oneOf" or "anyOf" or "not" or "if" or "then" or "else"
-            or "const" or "enum" or "patternProperties" or "propertyNames" or "unevaluatedProperties" or "dependentSchemas");
+            or "const" or "enum" or "patternProperties" or "propertyNames" or "unevaluatedProperties" or "dependentSchemas"
+            || field.Key is "contains" or "unevaluatedItems" && AllowsType(schema, "array"));
 
     private static bool AllowsType(JsonObject schema, string type) => schema["type"] switch
     {
@@ -491,7 +534,10 @@ internal static class RequestBodyCompatibility
     private static bool IsBoolean(JsonNode? node, bool expected) =>
         node is JsonValue scalar && scalar.TryGetValue<bool>(out var actual) && actual == expected;
 
-    private static JsonObject? Resolve(JsonObject document, JsonNode? node, bool schema = false)
+    private static JsonObject? Resolve(JsonObject document, JsonNode? node, bool schema = false) =>
+        ResolveNode(document, node, schema) as JsonObject;
+
+    private static JsonNode? ResolveNode(JsonObject document, JsonNode? node, bool schema = false)
     {
         HashSet<JsonObject>? chain = null;
         while (node is JsonObject current && current["$ref"] is JsonValue value
@@ -517,7 +563,7 @@ internal static class RequestBodyCompatibility
                 };
             }
         }
-        return node as JsonObject;
+        return node;
     }
 
     private static JsonObject Read(SpecDocument spec)
