@@ -94,23 +94,26 @@ function App() {
 function Workspace({ projects }: { projects: Project[] }) {
   const [projectId, setProject] = useState(projects[0].id);
   const [analysisId, setAnalysis] = useState<string>();
+  const [historyCursor, setHistoryCursor] = useState<string>();
   const project = projects.find(item => item.id === projectId) ?? projects[0];
   return <main>
     <div className="toolbar">
       <label>Project<select value={project.id} onChange={event => {
         setProject(event.target.value);
         setAnalysis(undefined);
+        setHistoryCursor(undefined);
       }}>{projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       <span className="project-role">{project.role}</span>
     </div>
     {analysisId ? <AnalysisView key={analysisId} id={analysisId} canVerify={project.role === "Maintainer"}
       back={() => setAnalysis(undefined)} />
-      : <History key={project.id} project={project} open={setAnalysis} />}
+      : <History project={project} open={setAnalysis} cursor={historyCursor} setCursor={setHistoryCursor} />}
   </main>;
 }
 
-function History({ project, open }: { project: Project; open: (id: string) => void }) {
-  const [cursor, setCursor] = useState<string>();
+function History({ project, open, cursor, setCursor }: {
+  project: Project; open: (id: string) => void; cursor?: string; setCursor: (value?: string) => void;
+}) {
   const params = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
   const { resource, retry } = useResource<{ items: Analysis[]; next_cursor: string | null }>(
     "/projects/" + project.id + "/analyses" + params);

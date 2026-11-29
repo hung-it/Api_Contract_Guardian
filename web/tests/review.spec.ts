@@ -58,6 +58,32 @@ test("hides protected content when a session expires", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Contract analysis" })).toHaveCount(0);
 });
 
+test("returns from an analysis to the same history page", async ({ page }) => {
+  const history = "**/api/v1/projects/*/analyses*";
+  await page.route(history, async route => {
+    const url = new URL(route.request().url());
+    const pageTwo = url.searchParams.has("cursor");
+    url.searchParams.delete("cursor");
+    const response = await route.fetch({ url: url.href });
+    const { items } = await response.json();
+    await route.fulfill({ response, json: {
+      items: items.filter((report: { status: string }) => report.status === (pageTwo ? "FAIL" : "PASS")),
+      next_cursor: pageTwo ? null : "next",
+    } });
+  });
+  // The test supplies the two pages while their records still come from PostgreSQL.
+  await signIn(page);
+  await page.getByRole("button", { name: "Next page" }).click();
+  const opened = page.getByRole("button", { name: /^Open FAIL report/ });
+  const label = await opened.getAttribute("aria-label");
+  await opened.click();
+  await expect(page.getByRole("heading", { name: "Contract analysis" })).toBeVisible();
+  await page.getByRole("button", { name: /Analysis history/ }).click();
+  await expect(page.getByRole("button", { name: label ?? "" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to latest" }).click();
+  await expect(page.getByRole("button", { name: /^Open PASS report/ })).toBeVisible();
+});
+
 test("lets a maintainer retry verification and keeps the original verdict", async ({ page }) => {
   let verified = false;
   const digest = "sha256:" + "d".repeat(64);

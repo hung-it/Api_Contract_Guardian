@@ -100,6 +100,23 @@ public sealed class PublishTests : PostgresApi
     }
 
     [Fact]
+    public async Task RejectsInconsistentSummaryWithoutStoringTheReport()
+    {
+        var report = JsonNode.Parse(Fixture("flowforge-breaking"))!;
+        report["summary"]!["errors"] = 0;
+        report["summary"]!["warnings"] = 1;
+        using var rejected = await Publish(report.ToJsonString(), Token);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        await using var db = Database();
+        Assert.Empty(await db.Analyses.ToListAsync());
+        Assert.Empty(await db.Findings.ToListAsync());
+
+        var corrected = Fixture("flowforge-breaking").Replace("\"errors\":1", "\"errors\":1.0", StringComparison.Ordinal);
+        using var valid = await Publish(corrected, Token);
+        Assert.Equal(HttpStatusCode.Created, valid.StatusCode);
+    }
+
+    [Fact]
     public async Task RejectsOversizedReport()
     {
         using var response = await Publish(new string(' ', 10 * 1024 * 1024 + 1), Token);

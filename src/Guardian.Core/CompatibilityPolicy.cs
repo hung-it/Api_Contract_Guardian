@@ -32,6 +32,7 @@ public sealed class CompatibilityPolicy
         "request-property-enum-value-removed",
         "request-property-type-changed",
         "request-property-type-generalized",
+        "response-body-additional-properties-widened",
         "response-property-became-optional",
         "response-property-type-changed",
         "response-required-property-removed",

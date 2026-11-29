@@ -98,7 +98,7 @@ foreach ($outcome in 'breaking', 'compatible') {
 Remove-Item Env:GUARDIAN_REPORT_TOKEN
 ```
 
-`publish` accepts JSON report v1 up to 10 MiB. It uses HTTPS or a loopback HTTP URL and reads the write token from the environment. On success it prints the analysis ID and verdict and exits `0`, including when the stored verdict is `FAIL`. An exact replay returns the same analysis ID. An incompatible payload for the same analysis key returns HTTP `409`. The bootstrap token expires after one day.
+`publish` accepts JSON report v1 up to 10 MiB. It uses HTTPS or a loopback HTTP URL and reads the write token from the environment. On success it prints the analysis ID and verdict and exits `0`, including when the stored verdict is `FAIL`. An exact replay returns the same analysis ID. An incompatible payload for the same analysis key returns HTTP `409`. A summary whose counts differ from the findings returns HTTP `422`. The bootstrap token expires after one day.
 
 For the local HTTPS profile and settings for independent GitHub and GitLab evidence verification, see [Demo HTTPS and CI evidence](docs/ci-evidence.md).
 
