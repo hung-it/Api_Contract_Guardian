@@ -60,6 +60,13 @@ unreachable in the source array. Changed response validation involving compositi
 dependencies, `if` with `then` or `else`, `unevaluatedProperties` or `unevaluatedItems`
 can produce an UNKNOWN finding when its effect is uncertain.
 
+Complex validation changes in matched request parameters and response headers can
+produce `request-parameter-compatibility-unproven` and
+`response-header-compatibility-unproven`. Operation-level parameters override
+declarations inherited from their path. Webhook and callback contract changes,
+including changes to referenced definitions, produce UNKNOWN and require review
+under the default policy.
+
 An unmapped finding stays UNKNOWN. With `fail_on_unknown: true`, UNKNOWN yields `INDETERMINATE` and exit `2`, even if there are ERR findings. With `false`, known findings decide the verdict. A known finding at or above the effective threshold yields `FAIL` and exit `2`. Otherwise the report is `PASS` and the exit code is `0`.
 
 An invalid spec yields `INDETERMINATE` and exit `3`. Engine errors yield `INDETERMINATE` and exit `4`. The JSON and Markdown reports include the effective findings and the SHA-256 of the policy bytes used. In CI, the baseline and policy come from a single protected target commit.

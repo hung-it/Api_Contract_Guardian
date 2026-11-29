@@ -35,7 +35,7 @@ paths:
         '409': { description: Different content for an existing analysis key }
         '413': { description: Report exceeds the byte limit }
         '415': { description: Expected a JSON media type }
-        '422': { description: Schema validation or persistence validation failed }
+        '422': { description: Report schema, summary counts, or persistence validation failed }
   /api/v1/auth/csrf:
     get:
       operationId: issueCsrf

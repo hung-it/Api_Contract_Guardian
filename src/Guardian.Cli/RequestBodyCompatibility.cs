@@ -47,9 +47,11 @@ internal static class RequestBodyCompatibility
 
         internal IReadOnlyList<ContractFinding> FindChanges()
         {
+            CompareNotificationContract(baseline["webhooks"], candidate["webhooks"],
+                "webhook-compatibility-unproven", "webhooks", "webhooks");
             if (baseline["paths"] is not JsonObject before || candidate["paths"] is not JsonObject after)
             {
-                return [];
+                return _findings;
             }
 
             var routes = after.Where(entry => entry.Key.StartsWith('/'))
@@ -69,10 +71,17 @@ internal static class RequestBodyCompatibility
                 {
                     var oldOperation = oldPath?[method] as JsonObject;
                     var newOperation = newPath?[method] as JsonObject;
+                    if (oldOperation is null || newOperation is null)
+                    {
+                        continue;
+                    }
                     var verb = method.ToUpperInvariant();
-                    CompareResponses(oldOperation?["responses"], newOperation?["responses"], verb, path);
-                    var oldBody = oldOperation?["requestBody"];
-                    var newBody = newOperation?["requestBody"];
+                    CompareParameters(oldPath, newPath, oldOperation, newOperation, verb, path);
+                    CompareNotificationContract(oldOperation["callbacks"], newOperation["callbacks"],
+                        "callback-compatibility-unproven", "paths", "callbacks", verb, path);
+                    CompareResponses(oldOperation["responses"], newOperation["responses"], verb, path);
+                    var oldBody = oldOperation["requestBody"];
+                    var newBody = newOperation["requestBody"];
                     if (Resolve(baseline, oldBody)?["content"] is not JsonObject oldContent
                         || Resolve(candidate, newBody)?["content"] is not JsonObject newContent)
                     {
@@ -88,6 +97,117 @@ internal static class RequestBodyCompatibility
             return _findings;
         }
 
+        private void CompareParameters(JsonObject? oldPath, JsonObject? newPath,
+            JsonObject oldOperation, JsonObject newOperation, string method, string path)
+        {
+            var parameters = ReadParameters(candidate, newPath, newOperation);
+            foreach (var ((location, name), oldParameter) in ReadParameters(baseline, oldPath, oldOperation))
+            {
+                if (parameters.TryGetValue((location, name), out var newParameter))
+                {
+                    CompareAttachedSchemas(oldParameter, newParameter, "request-parameter-compatibility-unproven",
+                        $"parameter {location} {name}", method, path);
+                }
+            }
+        }
+
+        private static Dictionary<(string Location, string Name), JsonObject> ReadParameters(
+            JsonObject document, JsonObject? path, JsonObject operation)
+        {
+            var parameters = new Dictionary<(string, string), JsonObject>();
+            foreach (var list in new[] { path?["parameters"], operation["parameters"] }.OfType<JsonArray>())
+            {
+                // Operation parameters override declarations inherited from the path.
+                foreach (var node in list)
+                {
+                    if (Resolve(document, node) is { } parameter
+                        && parameter["in"]?.GetValue<string>() is { } location
+                        && parameter["name"]?.GetValue<string>() is { } name)
+                    {
+                        parameters[(location, location == "header" ? name.ToLowerInvariant() : name)] = parameter;
+                    }
+                }
+            }
+            return parameters;
+        }
+
+        private void CompareAttachedSchemas(JsonObject before, JsonObject after,
+            string rule, string subject, string method, string path)
+        {
+            CompareAttachedSchema(before["schema"], after["schema"], rule, subject, method, path);
+            if (before["content"] is JsonObject oldContent && after["content"] is JsonObject newContent)
+            {
+                foreach (var (mediaType, oldMedia) in oldContent)
+                {
+                    CompareAttachedSchema((oldMedia as JsonObject)?["schema"],
+                        (newContent[mediaType] as JsonObject)?["schema"], rule, subject + " " + mediaType, method, path);
+                }
+            }
+        }
+
+        private void CompareAttachedSchema(JsonNode? before, JsonNode? after,
+            string rule, string subject, string method, string path)
+        {
+            if (before is null || after is null)
+            {
+                return;
+            }
+            var oldShape = ValidationShape(baseline, before, [], 0);
+            var newShape = ValidationShape(candidate, after, [], 0);
+            if (!JsonNode.DeepEquals(oldShape, newShape)
+                && (NeedsResponseFallback(oldShape) || NeedsResponseFallback(newShape)))
+            {
+                ReportUnproven(rule, "paths", subject, method, path);
+            }
+        }
+
+        private void CompareNotificationContract(JsonNode? before, JsonNode? after,
+            string rule, string section, string subject, string? method = null, string? path = null)
+        {
+            if (before is null && after is null)
+            {
+                return;
+            }
+            if (!JsonNode.DeepEquals(ReferencedShape(baseline, before, [], 0), ReferencedShape(candidate, after, [], 0)))
+            {
+                ReportUnproven(rule, section, subject, method, path);
+            }
+        }
+
+        private JsonNode? ReferencedShape(JsonObject document, JsonNode? node, HashSet<JsonObject> ancestors, int depth)
+        {
+            CheckBudget(depth);
+            if (node is JsonArray list)
+            {
+                return new JsonArray(list.Select(value => ReferencedShape(document, value, ancestors, depth + 1)).ToArray());
+            }
+            if (node is not JsonObject obj)
+            {
+                return node?.DeepClone();
+            }
+            if (!ancestors.Add(obj))
+            {
+                return JsonValue.Create("$recursive");
+            }
+            var result = new JsonObject();
+            foreach (var (key, value) in obj)
+            {
+                var target = key == "$ref" && value is JsonValue reference && reference.TryGetValue<string>(out var pointer)
+                    ? ResolveReference(document, pointer) ?? value : value;
+                result[key] = ReferencedShape(document, target, ancestors, depth + 1);
+            }
+            ancestors.Remove(obj);
+            return result;
+        }
+
+        private void ReportUnproven(string rule, string section, string subject, string? method, string? path)
+        {
+            var fingerprint = FindingNormalizer.Fingerprint(
+                ["guardian-finding-v1", "guardian", rule, section, method ?? "", path ?? "", subject]);
+            _findings.Add(new(rule, FindingSeverity.UNKNOWN, method, path, section, null, null,
+                $"Compatibility of {subject} could not be proven.", fingerprint));
+        }
+
         private void CompareResponses(JsonNode? before, JsonNode? after, string method, string path)
         {
             if (before is not JsonObject prior || after is not JsonObject next)
@@ -97,8 +217,25 @@ internal static class RequestBodyCompatibility
             foreach (var (status, response) in prior)
             {
                 if (status.StartsWith("x-", StringComparison.OrdinalIgnoreCase)
-                    || Resolve(baseline, response)?["content"] is not JsonObject oldContent
-                    || Resolve(candidate, next[status])?["content"] is not JsonObject newContent)
+                    || Resolve(baseline, response) is not { } oldResponse
+                    || Resolve(candidate, next[status]) is not { } newResponse)
+                {
+                    continue;
+                }
+                if (oldResponse["headers"] is JsonObject oldHeaders && newResponse["headers"] is JsonObject newHeaders)
+                {
+                    var headers = newHeaders.ToLookup(entry => entry.Key, StringComparer.OrdinalIgnoreCase);
+                    foreach (var (name, raw) in oldHeaders)
+                    {
+                        if (Resolve(baseline, raw) is { } oldHeader
+                            && Resolve(candidate, headers[name].FirstOrDefault().Value) is { } newHeader)
+                        {
+                            CompareAttachedSchemas(oldHeader, newHeader, "response-header-compatibility-unproven",
+                                $"response {status} header {name.ToLowerInvariant()}", method, path);
+                        }
+                    }
+                }
+                if (oldResponse["content"] is not JsonObject oldContent || newResponse["content"] is not JsonObject newContent)
                 {
                     continue;
                 }
@@ -300,6 +437,15 @@ internal static class RequestBodyCompatibility
         private IEnumerable<(JsonNode? Before, JsonNode? After, string Segment)> ArrayItems(
             JsonObject before, JsonObject after, bool response)
         {
+            var source = response ? after : before;
+            var limit = source["maxItems"] is JsonValue cap && cap.TryGetValue<int>(out var maximum)
+                ? maximum : int.MaxValue;
+            var required = source["minItems"] is JsonValue minimum && minimum.TryGetValue<int>(out var count)
+                ? count : 0;
+            if (limit == 0 || required > limit)
+            {
+                yield break;
+            }
             if (!_openApi31)
             {
                 yield return (before["items"], after["items"], "/items");
@@ -308,13 +454,18 @@ internal static class RequestBodyCompatibility
             var left = before["prefixItems"] as JsonArray;
             var right = after["prefixItems"] as JsonArray;
             var prefixLength = Math.Max(left?.Count ?? 0, right?.Count ?? 0);
-            var source = response ? after : before;
             var document = response ? candidate : baseline;
-            var limit = source["maxItems"] is JsonValue cap && cap.TryGetValue<int>(out var maximum)
-                ? maximum : int.MaxValue;
             var open = JsonValue.Create(true);
             var oldTail = before["items"] ?? open;
             var newTail = after["items"] ?? open;
+            var sourcePrefix = response ? right : left;
+            var sourceTail = response ? newTail : oldTail;
+            if (sourcePrefix?.Take(required).Any(item => IsImpossibleItem(ResolveNode(document, item, schema: true))) == true
+                || required > (sourcePrefix?.Count ?? 0)
+                    && IsImpossibleItem(ResolveNode(document, sourceTail, schema: true)))
+            {
+                yield break;
+            }
             for (var index = 0; index < Math.Min(prefixLength, limit); index++)
             {
                 var oldItem = left is not null && index < left.Count ? left[index] : oldTail;

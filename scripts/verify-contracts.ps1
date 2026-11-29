@@ -242,6 +242,81 @@ $responseImpossibleOpen = Write-ResponseSecondItem 'response-impossible-prefix-o
 $reachableObject = @{ type = @('object', 'null'); minProperties = 1; maxProperties = 0 }
 $responseReachableTyped = Write-ResponseSecondItem 'response-reachable-prefix-typed' $reachableObject $responseStringSchema
 $responseReachableOpen = Write-ResponseSecondItem 'response-reachable-prefix-open' $reachableObject $responseOpenSchema
+function Write-EmbeddedSchema([string]$Name, [string]$Surface, [hashtable]$Schema) {
+    Write-Variant $Name { param($spec)
+        $path = $spec.paths.'/tasks'
+        switch ($Surface) {
+            'query' {
+                $path.post | Add-Member -NotePropertyName parameters -NotePropertyValue @(
+                    @{ name = 'filter'; in = 'query'; style = 'deepObject'; explode = $true; schema = $Schema })
+            }
+            'inherited-query' {
+                $path | Add-Member -NotePropertyName parameters -NotePropertyValue @(
+                    @{ name = 'filter'; in = 'query'; style = 'deepObject'; explode = $true; schema = $Schema })
+            }
+            'header' {
+                $path.get.responses.'200' | Add-Member -NotePropertyName headers -NotePropertyValue @{
+                    'X-Summary' = @{ schema = $Schema }
+                }
+            }
+            default {
+                $spec.components.schemas | Add-Member -NotePropertyName Notification -NotePropertyValue $Schema
+                $operation = @{ post = @{
+                    requestBody = @{ content = @{ 'application/json' = @{ schema = @{ '$ref' = '#/components/schemas/Notification' } } } }
+                    responses = @{ '200' = @{ description = 'Acknowledged' } }
+                } }
+                if ($Surface.EndsWith('webhook')) {
+                    $spec | Add-Member -NotePropertyName webhooks -NotePropertyValue @{ delivery = $operation }
+                    if ($Surface -eq 'standalone-webhook') { $spec.PSObject.Properties.Remove('paths') }
+                } else {
+                    $path.post | Add-Member -NotePropertyName callbacks -NotePropertyValue @{
+                        delivery = @{ '{$request.body#/hook}' = $operation }
+                    }
+                }
+            }
+        }
+    }
+}
+$openEmbedded = @{ type = 'object'; additionalProperties = $true }
+$closedEmbedded = @{ type = 'object'; additionalProperties = $false }
+$schemaSurfaceCases = foreach ($surface in @('query', 'inherited-query', 'header', 'webhook', 'standalone-webhook', 'callback')) {
+    $rule = switch ($surface) {
+        'header' { 'response-header-compatibility-unproven' }
+        'webhook' { 'webhook-compatibility-unproven' }
+        'standalone-webhook' { 'webhook-compatibility-unproven' }
+        'callback' { 'callback-compatibility-unproven' }
+        default { 'request-parameter-compatibility-unproven' }
+    }
+    $first = $openEmbedded
+    $second = $closedEmbedded
+    if ($surface -eq 'header') { $first, $second = $second, $first }
+    $method = switch ($surface) {
+        { $_ -in @('header', 'inherited-query') } { 'GET' }
+        { $_ -in @('query', 'callback') } { 'POST' }
+    }
+    $route = if ($method) { '/tasks' }
+    @{ Name = "schema-surface-$surface"; Code = 2; Status = 'INDETERMINATE'; Rule = $rule; Severity = 'UNKNOWN';
+       Method = $method; Path = $route;
+       Args = @('compare', '--base', (Write-EmbeddedSchema "$surface-before" $surface $first),
+                '--candidate', (Write-EmbeddedSchema "$surface-after" $surface $second)) }
+}
+$queryDocsOnly = Write-EmbeddedSchema 'query-docs-only' 'query' ($openEmbedded + @{ description = 'Updated' })
+$impossibleArrayTyped = Write-ResponseSchema 'minimum-unreachable-typed' @{
+    type = 'array'; minItems = 2; prefixItems = @($responseStringSchema); items = $false
+}
+$impossibleArrayOpen = Write-ResponseSchema 'minimum-unreachable-open' @{
+    type = 'array'; minItems = 2; prefixItems = @($responseOpenSchema); items = $false
+}
+function Write-EmptyArray30([string]$Name, [hashtable]$Item) {
+    Write-Variant $Name { param($spec)
+        $spec.openapi = '3.0.3'
+        $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
+            type = 'array'; maxItems = 0; items = $Item
+        }
+    }
+}
+$emptyArrayTyped30 = Write-EmptyArray30 'empty-array-typed-30' $responseStringSchema
+$emptyArrayOpen30 = Write-EmptyArray30 'empty-array-open-30' $responseOpenSchema
 $responseNested = Write-Variant 'response-nested-extras' { param($spec)
     $spec.components.schemas | Add-Member -NotePropertyName Extra -NotePropertyValue $responseStringSchema
     $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
@@ -434,6 +509,13 @@ $goldens = @(
        Code = 0; Status = 'PASS' }
     @{ Name = 'response-second-item-reachable'; Args = @('compare', '--base', $responseReachableTyped, '--candidate', $responseReachableOpen);
        Code = 2; Status = 'FAIL'; Rule = 'response-body-additional-properties-widened'; Severity = 'ERR'; Method = 'GET'; Path = '/tasks' }
+    $schemaSurfaceCases
+    @{ Name = 'schema-query-docs-only'; Args = @('compare', '--base', (Join-Path $inputs.FullName 'query-before.json'), '--candidate', $queryDocsOnly);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-minimum-unreachable'; Args = @('compare', '--base', $impossibleArrayTyped, '--candidate', $impossibleArrayOpen);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-empty-array-30'; Args = @('compare', '--base', $emptyArrayTyped30, '--candidate', $emptyArrayOpen30);
+       Code = 0; Status = 'PASS' }
     @{ Name = 'request-media-type-removed'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType, '--policy', $relaxed);
        Code = 2; Status = 'FAIL'; Rule = 'request-body-media-type-removed'; Severity = 'ERR'; Method = 'POST'; Path = '/tasks' }
     @{ Name = 'request-media-type-removed-strict'; Args = @('compare', '--base', $base31, '--candidate', $changedMediaType);

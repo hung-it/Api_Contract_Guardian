@@ -45,6 +45,10 @@ internal static class ReportIngestion
             {
                 return Results.Problem(statusCode: 422, title: "Report does not match schema v1.");
             }
+            if (!SummaryMatchesFindings(root))
+            {
+                return Results.Problem(statusCode: 422, title: "Report summary does not match its findings.");
+            }
             return await Persist(projectId, root, hash, db, cancellationToken);
         }
         catch (JsonException)
@@ -60,6 +64,22 @@ internal static class ReportIngestion
         {
             return Results.Problem(statusCode: 422, title: "Report contains values unsupported by PostgreSQL.");
         }
+    }
+
+    private static bool SummaryMatchesFindings(JsonElement report)
+    {
+        var counts = report.GetProperty("findings").EnumerateArray()
+            .CountBy(finding => finding.GetProperty("severity").GetString()!)
+            .ToDictionary();
+        var expected = JsonSerializer.SerializeToElement(new
+        {
+            errors = counts.GetValueOrDefault("ERR"),
+            warnings = counts.GetValueOrDefault("WARN"),
+            info = counts.GetValueOrDefault("INFO"),
+            unknown = counts.GetValueOrDefault("UNKNOWN"),
+        });
+        var summary = report.GetProperty("summary");
+        return expected.EnumerateObject().All(count => JsonElement.DeepEquals(summary.GetProperty(count.Name), count.Value));
     }
 
     private static async Task<IResult> Persist(Guid projectId, JsonElement root, string tokenHash, GuardianDb db,
