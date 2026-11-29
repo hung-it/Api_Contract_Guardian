@@ -174,7 +174,55 @@ $responseConditionalNames = Write-ResponseSchema 'response-conditional-names' @{
 $responseLooserNames = Write-ResponseSchema 'response-looser-names' @{
     type = 'object'; propertyNames = @{ if = @{ pattern = '^x' }; then = @{} }
 }
+$requiredFlag = @{ required = @('flag') }
+$requiredOther = @{ required = @('other') }
+$requiredKey = @{ required = @('key') }
+$responseRequiredFlag = Write-ResponseSchema 'response-required-undeclared' (@{ type = 'object' } + $requiredFlag)
+$responseNoRequired = Write-ResponseSchema 'response-no-required' @{ type = 'object' }
+$requestRequiredFlag = Write-ObjectBody 'request-required-undeclared' (@{ type = 'object' } + $requiredFlag)
+$requestNoRequired = Write-ObjectBody 'request-no-required' @{ type = 'object' }
+$enumObject = @{ type = 'object'; enum = @(@{}, @{ flag = $true }) }
+$responseEnumRequired = Write-ResponseSchema 'response-enum-required' ($enumObject + $requiredFlag)
+$responseEnumOptional = Write-ResponseSchema 'response-enum-optional' $enumObject
+$constObject = @{ type = 'object'; const = @{} }
+$responseConstRequired = Write-ResponseSchema 'response-const-required' ($constObject + $requiredFlag)
+$responseConstOptional = Write-ResponseSchema 'response-const-optional' $constObject
+function Write-ResponseAlias([string]$Name, [hashtable]$Schema) {
+    Write-Variant $Name { param($spec)
+        $spec.components.schemas | Add-Member -NotePropertyName Target -NotePropertyValue @{ type = 'object' }
+        $spec.components.schemas | Add-Member -NotePropertyName Alias -NotePropertyValue (
+            $Schema + @{ '$ref' = '#/components/schemas/Target' })
+        $spec.paths.'/tasks'.get.responses.'200'.content.'application/json'.schema = @{
+            '$ref' = '#/components/schemas/Alias'
+        }
+    }
+}
+$responseConditionalAlias = Write-ResponseAlias 'response-conditional-alias' $conditional
+$responseLooserAlias = Write-ResponseAlias 'response-looser-alias' $looserThen
+$responseAliasDocs = Write-ResponseAlias 'response-conditional-alias-docs' ($conditional + @{ description = 'Updated' })
+$responseAliasRequired = Write-ResponseAlias 'response-alias-flag' $requiredFlag
+$responseAliasRequiredOther = Write-ResponseAlias 'response-alias-other' $requiredOther
+$composedRequired = foreach ($keyword in @('allOf', 'anyOf', 'oneOf', 'dependentSchemas')) {
+    $beforeBody = @{}
+    $afterBody = @{}
+    if ($keyword -eq 'dependentSchemas') {
+        $beforeBody[$keyword] = @{ trigger = $requiredFlag }
+        $afterBody[$keyword] = @{ trigger = $requiredOther }
+    } else {
+        $beforeBody[$keyword] = @($requiredFlag, $requiredKey)
+        $afterBody[$keyword] = @($requiredOther, $requiredKey)
+    }
+    @{ Name = "response-required-under-$keyword"; Code = 2; Status = 'INDETERMINATE';
+       Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks';
+       Args = @('compare', '--base', (Write-ResponseSchema "$keyword-original" $beforeBody),
+                '--candidate', (Write-ResponseSchema "$keyword-changed" $afterBody)) }
+}
+$anyOfReordered = Write-ResponseSchema 'response-anyof-reordered' @{ anyOf = @($requiredKey, $requiredFlag) }
 $impossibleObject = @{ type = 'object'; minProperties = 1; maxProperties = 0 }
+$impossibleRequest = @{ type = 'object'; minProperties = 2; maxProperties = 1 }
+$requestImpossibleObject = Write-ObjectBody 'request-impossible-object' $impossibleRequest
+$requestImpossibleObjectClosed = Write-ObjectBody 'request-impossible-object-closed' (
+    $impossibleRequest + @{ additionalProperties = $false })
 $requestImpossibleOpen = Write-ObjectBody 'request-impossible-prefix-open' @{
     type = 'array'; prefixItems = @($impossibleObject, $responseOpenSchema); items = $false
 }
@@ -358,6 +406,27 @@ $goldens = @(
     @{ Name = 'response-conditional-property-names'; Args = @('compare', '--base', $responseConditionalNames, '--candidate', $responseLooserNames);
        Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
     @{ Name = 'response-conditional-docs-only'; Args = @('compare', '--base', $responseConditional, '--candidate', $responseConditionalDocs);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-conditional-alias'; Args = @('compare', '--base', $responseConditionalAlias, '--candidate', $responseLooserAlias);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-conditional-alias-docs-only'; Args = @('compare', '--base', $responseConditionalAlias, '--candidate', $responseAliasDocs);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-required-alias'; Args = @('compare', '--base', $responseAliasRequired, '--candidate', $responseAliasRequiredOther);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'request-required-undeclared'; Args = @('compare', '--base', $requestNoRequired, '--candidate', $requestRequiredFlag);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'request-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'POST'; Path = '/tasks' }
+    @{ Name = 'response-required-undeclared'; Args = @('compare', '--base', $responseRequiredFlag, '--candidate', $responseNoRequired);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-required-undeclared-added'; Args = @('compare', '--base', $responseNoRequired, '--candidate', $responseRequiredFlag);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'response-enum-required-removed'; Args = @('compare', '--base', $responseEnumRequired, '--candidate', $responseEnumOptional);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    @{ Name = 'response-const-required-removed'; Args = @('compare', '--base', $responseConstRequired, '--candidate', $responseConstOptional);
+       Code = 2; Status = 'INDETERMINATE'; Rule = 'response-body-compatibility-unproven'; Severity = 'UNKNOWN'; Method = 'GET'; Path = '/tasks' }
+    $composedRequired
+    @{ Name = 'response-anyof-reordered'; Args = @('compare', '--base', (Join-Path $inputs.FullName 'anyOf-original.json'), '--candidate', $anyOfReordered);
+       Code = 0; Status = 'PASS' }
+    @{ Name = 'request-impossible-object'; Args = @('compare', '--base', $requestImpossibleObject, '--candidate', $requestImpossibleObjectClosed);
        Code = 0; Status = 'PASS' }
     @{ Name = 'request-second-item-unreachable'; Args = @('compare', '--base', $requestImpossibleOpen, '--candidate', $requestImpossibleTyped);
        Code = 0; Status = 'PASS' }

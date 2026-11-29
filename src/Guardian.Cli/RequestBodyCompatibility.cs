@@ -140,10 +140,15 @@ internal static class RequestBodyCompatibility
             {
                 return;
             }
-            if (AllowsType(oldSchema, "object") && AllowsType(newSchema, "object"))
+            if (AllowsType(oldSchema, "object") && AllowsType(newSchema, "object")
+                && !HasConflictingPropertyBounds(newSchema))
             {
                 var oldProperties = oldSchema["properties"] as JsonObject;
                 var newProperties = newSchema["properties"] as JsonObject;
+                if (HasUntrackedRequiredChange(newSchema, oldSchema, oldProperties))
+                {
+                    ResponseFinding(response, location + "/required", definite: false);
+                }
                 var required = (newSchema["required"] as JsonArray)?.Select(name => name!.GetValue<string>())
                     .Where(name => !IsBoolean(Resolve(candidate, newProperties?[name])?["writeOnly"], true)) ?? [];
                 var hasAdditional = HasRoomForExtraProperty(newSchema, newProperties, candidate, "writeOnly")
@@ -219,11 +224,18 @@ internal static class RequestBodyCompatibility
                 return;
             }
 
-            if (AllowsType(oldSchema, "object") && AllowsType(newSchema, "object"))
+            if (AllowsType(oldSchema, "object") && AllowsType(newSchema, "object")
+                && !HasConflictingPropertyBounds(oldSchema))
             {
                 var oldAdditional = oldSchema["additionalProperties"];
                 var oldProperties = oldSchema["properties"] as JsonObject;
                 var newProperties = newSchema["properties"] as JsonObject;
+                if (HasUntrackedRequiredChange(oldSchema, newSchema, newProperties))
+                {
+                    Finding(Unproven, FindingSeverity.UNKNOWN,
+                        "Compatibility of the changed required properties could not be proven.",
+                        method, path, mediaType, location + "/required");
+                }
                 var hasRoom = HasRoomForExtraProperty(oldSchema, oldProperties);
                 var required = (oldSchema["required"] as JsonArray)?.Select(name => name!.GetValue<string>()) ?? [];
                 if (hasRoom || required.Any(name => oldProperties?[name] is null && newProperties?[name] is null))
@@ -407,6 +419,15 @@ internal static class RequestBodyCompatibility
                 return JsonValue.Create("$recursive");
             }
 
+            var target = schema["$ref"] is JsonValue reference && reference.TryGetValue<string>(out var pointer)
+                ? ResolveReference(document, pointer) : null;
+            // Follow a single hop so validation keywords beside an intermediate reference survive.
+            if (target is not null && schema.All(field => field.Key == "$ref" || IsAnnotation(field.Key)))
+            {
+                var targetShape = ValidationShape(document, target, ancestors, depth + 1);
+                ancestors.Remove(schema);
+                return targetShape;
+            }
             var shape = new JsonObject();
             foreach (var (key, value) in schema)
             {
@@ -416,15 +437,18 @@ internal static class RequestBodyCompatibility
                 }
                 shape[key] = (key, value) switch
                 {
-                    ("$ref", _) when ResolveNode(document, schema) is { } target =>
+                    ("$ref", _) when target is not null =>
                         ValidationShape(document, target, ancestors, depth + 1),
                     ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
                         new JsonObject(map.Select(item => KeyValuePair.Create(item.Key,
                             ValidationShape(document, item.Value, ancestors, depth + 1)))),
-                    ("allOf", JsonArray branches) => new JsonArray(branches
+                    ("allOf" or "anyOf" or "oneOf", JsonArray branches) => new JsonArray(branches
                         .Select(item => ValidationShape(document, item, ancestors, depth + 1))
                         .OrderBy(item => Canonical(item)?.ToJsonString(), StringComparer.Ordinal).ToArray()),
-                    ("anyOf" or "oneOf" or "prefixItems", JsonArray list) =>
+                    ("required", JsonArray names) => new JsonArray(names
+                        .OrderBy(name => name?.GetValue<string>(), StringComparer.Ordinal)
+                        .Select(name => name?.DeepClone()).ToArray()),
+                    ("prefixItems", JsonArray list) =>
                         new JsonArray(list.Select(item => ValidationShape(document, item, ancestors, depth + 1)).ToArray()),
                     ("items" or "additionalProperties" or "not" or "if" or "then" or "else" or "contains"
                        or "propertyNames" or "unevaluatedProperties" or "unevaluatedItems" or "additionalItems", _) =>
@@ -439,15 +463,18 @@ internal static class RequestBodyCompatibility
         private bool NeedsResponseFallback(JsonNode? shape)
         {
             return shape is JsonObject schema
-                && (_openApi31 && schema.ContainsKey("if") && (schema.ContainsKey("then") || schema.ContainsKey("else"))
+                && (_openApi31 && (schema.ContainsKey("$ref") && schema.Count > 1
+                        || schema.ContainsKey("if") && (schema.ContainsKey("then") || schema.ContainsKey("else")))
                     || schema.Any(field => field switch
                     {
-                        ("additionalProperties" or "unevaluatedProperties" or "unevaluatedItems", _) => true,
-                        ("properties" or "patternProperties" or "dependentSchemas", JsonObject map) =>
+                        ("additionalProperties" or "unevaluatedProperties" or "unevaluatedItems"
+                         or "allOf" or "anyOf" or "oneOf" or "not" or "dependentSchemas" or "dependentRequired", _) => true,
+                        ("required", JsonArray names) => names.Count > 0,
+                        ("properties" or "patternProperties", JsonObject map) =>
                             map.Any(entry => NeedsResponseFallback(entry.Value)),
-                        ("allOf" or "anyOf" or "oneOf" or "prefixItems", JsonArray branches) =>
+                        ("prefixItems", JsonArray branches) =>
                             branches.Any(NeedsResponseFallback),
-                        ("$ref" or "items" or "not" or "if" or "then" or "else" or "contains"
+                        ("$ref" or "items" or "if" or "then" or "else" or "contains"
                          or "propertyNames" or "additionalItems", _) =>
                             NeedsResponseFallback(field.Value),
                         _ => false,
@@ -530,6 +557,11 @@ internal static class RequestBodyCompatibility
         _ => null,
     };
 
+    private static bool HasUntrackedRequiredChange(JsonObject source, JsonObject destination, JsonObject? properties) =>
+        destination["required"] is JsonArray required && required.Any(item =>
+            item is JsonValue value && value.TryGetValue<string>(out var name)
+            && properties?.ContainsKey(name) != true && !IsRequired(source, name));
+
     private static bool IsRequired(JsonObject schema, string name) =>
         schema["required"] is JsonArray list && list.Any(item => IsString(item, name));
 
@@ -538,7 +570,8 @@ internal static class RequestBodyCompatibility
 
     private static bool HasComplexConstraints(JsonObject schema, string excluded = "readOnly") => IsBoolean(schema[excluded], true)
         || schema.Any(field => field.Key is "allOf" or "oneOf" or "anyOf" or "not" or "if" or "then" or "else"
-            or "const" or "enum" or "patternProperties" or "propertyNames" or "unevaluatedProperties" or "dependentSchemas"
+            or "const" or "enum" or "patternProperties" or "propertyNames" or "unevaluatedProperties"
+            or "dependentSchemas" or "dependentRequired"
             || field.Key is "contains" or "unevaluatedItems" && AllowsType(schema, "array"));
 
     private static bool AllowsType(JsonObject schema, string type) => schema["type"] switch
@@ -563,25 +596,35 @@ internal static class RequestBodyCompatibility
         while (node is JsonObject current && current["$ref"] is JsonValue value
             && value.TryGetValue<string>(out var reference))
         {
-            if (!reference.StartsWith("#/", StringComparison.Ordinal) || !(chain ??= []).Add(current)
+            if (!(chain ??= []).Add(current)
                 || (schema && current.Any(field => field.Key is not ("$ref" or "title" or "description" or "example" or "examples"))))
             {
                 return null;
             }
 
-            node = document;
-            foreach (var segment in Uri.UnescapeDataString(reference[2..]).Split('/'))
+            node = ResolveReference(document, reference);
+        }
+        return node;
+    }
+
+    private static JsonNode? ResolveReference(JsonObject document, string reference)
+    {
+        if (!reference.StartsWith("#/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+        JsonNode? node = document;
+        foreach (var segment in Uri.UnescapeDataString(reference[2..]).Split('/'))
+        {
+            var key = segment.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal);
+            node = node switch
             {
-                var key = segment.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal);
-                node = node switch
-                {
-                    JsonObject mapping => mapping[key],
-                    JsonArray sequence when (key.Length == 1 || !key.StartsWith('0'))
-                        && int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out var index)
-                        && index < sequence.Count => sequence[index],
-                    _ => null,
-                };
-            }
+                JsonObject mapping => mapping[key],
+                JsonArray sequence when (key.Length == 1 || !key.StartsWith('0'))
+                    && int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                    && index < sequence.Count => sequence[index],
+                _ => null,
+            };
         }
         return node;
     }

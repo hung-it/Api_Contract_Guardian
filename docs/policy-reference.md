@@ -44,15 +44,21 @@ A validation change in a composed schema that the comparison cannot prove compat
 produces the UNKNOWN finding `request-body-compatibility-unproven`. Description and
 example edits and reordering unchanged `allOf` branches leave the validation shape unchanged.
 
+Adding a request requirement or removing a response requirement for a name outside
+`properties` can produce an UNKNOWN finding. Required properties are also considered
+when other constraints such as `enum`, `const` or composition affect validation.
+The comparison follows internal references
+one hop at a time to retain validation keywords that appear next to intermediate `$ref`s.
+
 For response bodies, the candidate's additional-property values must fit the baseline.
 This check pairs operations, response codes and media types and follows nested properties,
 array items and internal references. An affected response schema that cannot be compared
 produces the UNKNOWN finding `response-body-compatibility-unproven`.
 For OpenAPI 3.1, the supplemental checks compare `prefixItems` by index and use `items`
 for subsequent positions. An item schema proven impossible also makes later positions
-unreachable in the source array. Changed response validation involving `if` with
-`then` or `else`, `unevaluatedProperties` or `unevaluatedItems` can produce an UNKNOWN
-finding when its effect is uncertain.
+unreachable in the source array. Changed response validation involving composition,
+dependencies, `if` with `then` or `else`, `unevaluatedProperties` or `unevaluatedItems`
+can produce an UNKNOWN finding when its effect is uncertain.
 
 An unmapped finding stays UNKNOWN. With `fail_on_unknown: true`, UNKNOWN yields `INDETERMINATE` and exit `2`, even if there are ERR findings. With `false`, known findings decide the verdict. A known finding at or above the effective threshold yields `FAIL` and exit `2`. Otherwise the report is `PASS` and the exit code is `0`.
 
